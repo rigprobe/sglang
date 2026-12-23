@@ -2227,6 +2227,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            if __import__("os").environ.get("LFM3_D1_DBG") and get_parallel().tp_rank == 0:
+                _dbg_n = getattr(self, "_d1_dbg_n", 0) + 1
+                self._d1_dbg_n = _dbg_n
+                if _dbg_n <= 6:
+                    print(f"[D1] step={_dbg_n} cand={candidates[0].tolist()}", flush=True)
+                    print(f"[D1] step={_dbg_n} pred={target_predict[0].tolist()}", flush=True)
+            if __import__("os").environ.get("LFM3_D1_DBG") and get_parallel().tp_rank == 0:
+                _dbg_n = getattr(self, "_d1_dbg_n", 0)
+                if _dbg_n <= 6:
+                    print(f"[D1] post step={_dbg_n}", flush=True)
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -2265,6 +2275,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     target_predict=target_predict,
                 )
                 out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+        if __import__("os").environ.get("LFM3_D1_DBG") and get_parallel().tp_rank == 0:
+            _dbg_n = getattr(self, "_d1_dbg_n", 0)
+            if _dbg_n <= 6:
+                print(f"[D1] step={_dbg_n} accept_len={accept_len.tolist()} bonus={bonus.tolist()} out={out_tokens[0].tolist()}", flush=True)
         if SIMULATE_ACC_LEN > 0:
             apply_dflash_simulated_acceptance(
                 candidates=candidates,

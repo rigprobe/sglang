@@ -309,6 +309,24 @@ class LogitsProcessorOutput:
                     sequences[i] = [row for span in spans for row in span.tolist()]
 
 
+def _lfm3_dump(sampled_logits, logits_metadata, tag):
+    """D1 diagnostics: dump sampled logits when LFM3_D1_DUMP is set."""
+    import os as _os
+    if not _os.environ.get("LFM3_D1_DUMP"):
+        return
+    try:
+        import torch as _t
+        n = int(getattr(_lfm3_dump, "n", 0)) + 1
+        _lfm3_dump.n = n
+        if n <= 200:
+            _dir = _os.environ.get("LFM3_D1_DUMP_DIR", "/tmp")
+            path = f"{_dir}/lfm3_d1_logits_{tag}_{n}.pt"
+            _t.save(sampled_logits.detach().float().cpu(), path)
+            print(f"[D1DUMP] {tag} {n} shape={tuple(sampled_logits.shape)} -> {path}", flush=True)
+    except Exception as e:
+        print("[D1DUMP] err", e, flush=True)
+
+
 @dataclasses.dataclass
 class LogitsMetadata:
     forward_mode: ForwardMode
@@ -637,6 +655,7 @@ class LogitsProcessor(nn.Module):
             )
 
             # Decode mode or extend mode without return_logprob.
+            _lfm3_dump(sampled_logits, logits_metadata, "noreturn")
             return LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
                 hidden_states=hidden_states_to_store,
@@ -655,6 +674,7 @@ class LogitsProcessor(nn.Module):
             skip_chunking_for_dp_attn=self.do_tensor_parallel_all_gather_dp_attn,
         )
 
+        _lfm3_dump(sampled_logits, logits_metadata, "logprob")
         logits_output = LogitsProcessorOutput(
             next_token_logits=sampled_logits,
             hidden_states=hidden_states_to_store,

@@ -4569,6 +4569,14 @@ class HybridLinearKVPool(KVCache):
             layer, *args, layer_id_override=local_layer_id, **kwargs
         )
 
+    def dequant_verify_prefix_workspace(self, layer, src_idx, page_size):
+        """Delegate the graph-safe verify prefix dequant to the full pool."""
+        self._wait_for_layer(layer.layer_id)
+        local_layer_id = self._transfer_full_attention_id(layer.layer_id)
+        return self.full_kv_pool.dequant_verify_prefix_workspace(
+            layer, src_idx, page_size, layer_id_override=local_layer_id
+        )
+
     def get_kv_scale_buffer(self, layer_id: int):
         # MXFP8 full_kv_pool exposes per-32 UE8M0 K/V scale buffers.
         self._wait_for_layer(layer_id)
