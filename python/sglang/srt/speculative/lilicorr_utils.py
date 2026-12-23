@@ -125,11 +125,11 @@ def target_input_embeddings(target_model):
 
 
 def lilicorr_candidates(
-    *, hidden_states: torch.Tensor, lm_head, topk: int
+    *, hidden_states: torch.Tensor, lm_head, topk: int, quant_cache=None
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     # log_softmax(logits).topk(topk) over the FULL vocabulary: the head was trained on it.
     ids, vals, lse = candidate_topk(
-        hidden_states, lm_head, int(topk), with_partition=True
+        hidden_states, lm_head, int(topk), with_partition=True, quant_cache=quant_cache
     )
     return vals.float() - lse.unsqueeze(-1), ids
 
@@ -182,6 +182,7 @@ def propose_lilicorr_block(
     anchor: Optional[torch.Tensor],
     sampling_info=None,
     sampling_enabled: bool = False,
+    quant_cache=None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     bs, block_size, hidden_size = draft_hidden.shape
     slots = block_size - 1
@@ -191,6 +192,7 @@ def propose_lilicorr_block(
         hidden_states=pass_hidden.reshape(bs * slots, hidden_size),
         lm_head=lm_head,
         topk=int(head.candidate_topk),
+        quant_cache=quant_cache,
     )
     candidate_tokens = candidate_tokens.view(bs, slots, int(head.candidate_topk))
 
@@ -247,11 +249,13 @@ class LiLiCorrDraftSampler:
         max_bs: int,
         anchor_features: int,
         sampling_enabled: bool,
+        quant_cache=None,
     ) -> None:
         self.head = head
         self.sampling_enabled = bool(sampling_enabled)
         self.embed_tokens = embed_tokens
         self.lm_head = lm_head
+        self.quant_cache = quant_cache
         self.block_size = int(block_size)
         self.slots = self.block_size - 1
         self.topk = int(head.candidate_topk)
@@ -336,6 +340,7 @@ class LiLiCorrDraftSampler:
             hidden_states=pass_hidden.reshape(rows, hidden_size),
             lm_head=self.lm_head,
             topk=self.topk,
+            quant_cache=self.quant_cache,
         )
         candidate_tokens = candidate_tokens.view(bs, self.slots, self.topk)
 
@@ -382,6 +387,7 @@ def build_lilicorr_draft_sampler(
     lm_head,
     block_size: int,
     sampling_enabled: bool = False,
+    quant_cache=None,
 ) -> Optional[LiLiCorrDraftSampler]:
     def eager(reason: str) -> None:
         logger.warning(
@@ -409,6 +415,7 @@ def build_lilicorr_draft_sampler(
         max_bs=int(max_bs),
         anchor_features=int(draft_model.fc.output_size),
         sampling_enabled=sampling_enabled,
+        quant_cache=quant_cache,
     )
     logger.info(
         "LiLiCorr select folded into the draft cuda graph: max_bs=%d block_size=%d K=%d.",

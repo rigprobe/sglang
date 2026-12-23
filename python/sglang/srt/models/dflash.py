@@ -89,12 +89,25 @@ def _logical_linear_weight_shape(
 
 
 def _project_candidate_logits(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    *,
+    num_org: int,
+    use_quant_head: bool,
+    quant_cache=None,
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
         weight = lm_head.weight
-        return torch.matmul(hidden.to(weight.dtype), weight[:num_org].T)
+        h = hidden.to(weight.dtype)
+        from sglang.srt.speculative.dflash_lm_head_quant import (
+            project_dflash_draft_lm_head,
+        )
+
+        quant_logits = project_dflash_draft_lm_head(h, quant_cache, num_org=num_org)
+        if quant_logits is not None:
+            return quant_logits
+        return torch.matmul(h, weight[:num_org].T)
     # A packed weight can't be row-sliced to the org vocab like the dense path,
     # and flashinfer's radix top-k rejects the crop view (non-contiguous), so
     # mask the padded tail out of the top-k instead.
@@ -110,6 +123,7 @@ def candidate_topk(
     k: int,
     *,
     with_partition: bool = False,
+    quant_cache=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
 
@@ -134,7 +148,11 @@ def candidate_topk(
         else int(lm_head.shard_indices.num_org_elements)
     )
     logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+        hidden,
+        lm_head,
+        num_org=num_org,
+        use_quant_head=use_quant_head,
+        quant_cache=quant_cache,
     )
     lse = None
     if with_partition:
@@ -1280,6 +1298,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        self.draft_lm_head_cache = None
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
@@ -1297,7 +1316,10 @@ class DFlash2DraftModel(DFlashDraftModel):
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,
+            self.lm_head,
+            self.candidate_selector.top_k,
+            quant_cache=self.draft_lm_head_cache,
         )
         return ids, self._transform_unary_logits(vals)
 
