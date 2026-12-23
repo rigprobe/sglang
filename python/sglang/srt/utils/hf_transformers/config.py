@@ -171,6 +171,24 @@ def _try_load_longcat_config(model, revision: Optional[str], **kwargs):
     )
 
 
+def _try_load_lfm3_dflash2_draft_config(model, revision: Optional[str], **kwargs):
+    config_dict, _ = PretrainedConfig.get_config_dict(
+        model, revision=revision, **kwargs
+    )
+    architectures = config_dict.get("architectures") or []
+    if (
+        config_dict.get("model_type") != "lfm3_dflash2_draft"
+        and "DFlash2DraftLfm3" not in architectures
+    ):
+        return None
+
+    from sglang.srt.configs.lfm3_dflash2 import Lfm3Dflash2DraftConfig
+
+    config = Lfm3Dflash2DraftConfig.from_dict(config_dict)
+    config._name_or_path = str(model)
+    return config
+
+
 def _try_load_raw_mamba_config(model, revision: Optional[str], **kwargs):
     """Recognize the original state-spaces Mamba-1 checkpoints.
 
@@ -222,6 +240,8 @@ class HfModelConfigParser(ModelConfigParserBase):
         **kwargs,
     ):
         config = _try_load_longcat_config(model, revision, **kwargs)
+        if config is None:
+            config = _try_load_lfm3_dflash2_draft_config(model, revision, **kwargs)
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
         if config is None:

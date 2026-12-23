@@ -365,6 +365,14 @@ def create_fused_set_kv_buffer_arg(
         }
 
 
+def configure_dflash_capture(model, layer_ids: list[int]) -> None:
+    if layer_ids is None:
+        raise ValueError("DFLASH requires explicit layer_ids for aux hidden capture.")
+
+    model.capture_aux_hidden_states = True
+    model.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+
 def permute_inv(perm: torch.Tensor) -> torch.Tensor:
     inv_perm = torch.empty_like(perm)
     inv_perm[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)
