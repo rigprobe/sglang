@@ -299,12 +299,32 @@ def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
         pred_hidden.reshape(-1, pred_hidden.shape[-1])
     )
     candidate_ids = candidate_ids.view(bs, num_pred, -1)
-    return candidate_ids, draft_model.candidate_selector.build_lattice(
+    scores = draft_model.candidate_selector.build_lattice(
         candidate_ids=candidate_ids,
         unary_logits=unary_logits.view(bs, num_pred, -1),
         hidden_states=pred_hidden,
         anchor_token_ids=anchor_token_ids,
     )
+    import os as _os
+
+    _dump = _os.environ.get("LFM3_TREE_DUMP")
+    if _dump:
+        try:
+            d = getattr(_selector_lattice, "_dump_n", 0)
+            if d < int(_dump):
+                _selector_lattice._dump_n = d + 1
+                tag = f"{_dump}_{d:03d}"
+                torch.save(
+                    {
+                        "candidate_ids": candidate_ids.detach().cpu(),
+                        "scores": scores.detach().float().cpu(),
+                        "anchor": anchor_token_ids.detach().cpu(),
+                    },
+                    f"/home/user/tree_dump/tree_{tag}.pt",
+                )
+        except Exception as e:
+            print("[LFM3_TREE_DUMP] failed", e, flush=True)
+    return candidate_ids, scores
 
 
 class _SelectorDraftSampler:
@@ -2303,6 +2323,23 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            import os as _os
+
+            if _os.environ.get("LFM3_TREE_DUMP3") and get_parallel().tp_rank == 0:
+                try:
+                    n = getattr(self, "_tree_dump_n", 0)
+                    if n < int(_os.environ["LFM3_TREE_DUMP3"]):
+                        self._tree_dump_n = n + 1
+                        torch.save(
+                            {
+                                "step": n,
+                                "candidates": candidates.detach().cpu(),
+                                "target_predict": target_predict.detach().cpu(),
+                            },
+                            f"/home/user/tree_dump/step_{n:03d}.pt",
+                        )
+                except Exception as e:
+                    print("[LFM3_TREE_DUMP3] failed", e, flush=True)
             if __import__("os").environ.get("LFM3_D1_DBG") and get_parallel().tp_rank == 0:
                 _dbg_n = getattr(self, "_d1_dbg_n", 0) + 1
                 self._d1_dbg_n = _dbg_n

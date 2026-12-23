@@ -314,6 +314,15 @@ class SWAKVPool(BaseSWAKVPool):
             layer, *args, layer_id_override=layer_id_pool, **kwargs
         )
 
+    def dequant_verify_prefix_workspace(self, layer, src_idx, page_size):
+        """Route the graph-safe verify prefix dequant to the layer's sub-pool."""
+        self._wait_for_layer(layer.layer_id)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        sub = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+        return sub.dequant_verify_prefix_workspace(
+            layer, src_idx, page_size, layer_id_override=layer_id_pool
+        )
+
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:
         assert self.full_to_swa_index_mapping is not None
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
