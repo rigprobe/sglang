@@ -111,6 +111,11 @@ class SWAKVPool(BaseSWAKVPool):
         ):
             if isinstance(pool, MHATokenToKVPool):
                 pool.model_layer_ids = tuple(layer_ids)
+        # Quantized sub-pools index per-layer global scales by layer.layer_id,
+        # so writes pass them the layer. Both sub-pools share one quant method.
+        self._pass_layer_to_sub_pool = getattr(
+            self.full_kv_pool, "is_quantized_kv_cache", False
+        )
         self.dsa_kv_cache_store_fp8 = False
         self.kv_cache_dim = None
         self.index_head_dim = None
@@ -343,7 +348,7 @@ class SWAKVPool(BaseSWAKVPool):
             )
         else:
             pool.set_kv_buffer(
-                None,
+                layer if self._pass_layer_to_sub_pool else None,
                 loc,
                 cache_k,
                 cache_v,
