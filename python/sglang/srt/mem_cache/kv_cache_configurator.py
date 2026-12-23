@@ -518,7 +518,18 @@ class KVCacheConfigurator:
             device=self.device,
             page_size=self.page_size,
         )
-        quant_method.configure_attention_backends_from_server_args(self.server_args)
+        if self.is_draft_worker:
+            # A draft runner runs one attention backend for every phase
+            # (resolve_attention_backend_strs). Its KV recipe must be
+            # configured for that backend, not the target's pair.
+            draft_backend = get_spec().speculative_draft_attention_backend
+            if draft_backend is None:
+                draft_backend = self.server_args.attention_backend
+            quant_method.configure_attention_backends(draft_backend, draft_backend)
+        else:
+            quant_method.configure_attention_backends_from_server_args(
+                self.server_args
+            )
         quant_method.load_scales_from_model(self.model)
         return quant_method
 

@@ -809,6 +809,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.kv_loc_plan,
             )
         elif forward_mode.is_target_verify():
+            self._prepare_dequant_workspace_metadata_for_verify(forward_batch)
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
@@ -819,6 +820,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 use_ragged=False,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=spec_info,
+                custom_kv_indices=self.dq_page_table,
                 plan=forward_batch.kv_loc_plan,
             )
         elif forward_mode.is_dllm_extend():
@@ -1051,6 +1053,49 @@ class FlashInferAttnBackend(AttentionBackend):
                 swa_lens + [256], self.page_size, device
             )
 
+    def _prepare_dequant_workspace_metadata_for_verify(
+        self, forward_batch: ForwardBatch
+    ) -> None:
+        """DQ workspace metadata for a DFLASH-style target-verify block.
+
+        The draft worker runs FlashInfer for its block-extend forward, but the
+        verify path (``is_target_verify``) never went through the extend
+        metadata builder: the dq page table stayed None and the dequant
+        workspace was skipped, so every draft layer read stale FP8 rows.
+        The draft worker hands in the *total* KV length (prefix + verify block)
+        as its host seq_lens_cpu, which is the same number the DFLASH verify
+        planner derives from the device prefix + draft_token_num.
+        """
+        self.dq_page_table = None
+        self.dq_page_table_swa = None
+        self.dq_paged_kernel_lens = None
+        self.cpu_req_pool_indices = None
+        if not self.prefill_uses_dequant_workspace:
+            return
+        spec_info = forward_batch.spec_info
+        if spec_info is None or spec_info.spec_input_type != SpecInputType.DFLASH_VERIFY:
+            return
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        if seq_lens_cpu is None:
+            return
+        raw = seq_lens_cpu if isinstance(seq_lens_cpu, list) else seq_lens_cpu.tolist()
+        paged_seq_lens = [
+            int(v.item()) if isinstance(v, torch.Tensor) else int(v) for v in raw
+        ]
+        if sum(paged_seq_lens) <= 0:
+            return
+        seq_lens_with_scratch = paged_seq_lens + [256]
+        device = forward_batch.req_pool_indices.device
+        self.dq_page_table, _ = _dq_page_table(
+            seq_lens_with_scratch, self.page_size, device
+        )
+        self.dq_paged_kernel_lens = torch.tensor(
+            paged_seq_lens, dtype=torch.int32, device=device
+        )
+        self.cpu_req_pool_indices = forward_batch.req_pool_indices.to(
+            "cpu", non_blocking=True
+        )
+
     def _kv_write_scales(self, layer: RadixAttention):
         if self.kv_cache_quant_method.needs_global_scale():
             return None, None
@@ -1080,6 +1125,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.decode_wrappers, swa_out_cache_loc=swa_out_cache_loc
             )
         elif forward_batch.forward_mode.is_target_verify():
+            self._prepare_dequant_workspace_metadata_for_verify(forward_batch)
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
                 forward_batch.seq_lens,
@@ -1090,6 +1136,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 use_ragged=False,
                 encoder_lens=forward_batch.encoder_lens,
                 spec_info=forward_batch.spec_info,
+                custom_kv_indices=self.dq_page_table,
                 plan=forward_batch.kv_loc_plan,
             )
             self.forward_metadata = PrefillMetadata(
@@ -1435,12 +1482,34 @@ class FlashInferAttnBackend(AttentionBackend):
         # We perform dequant for chunk prefill/cache reuse.
         pool = self.token_to_kv_pool
         if self.prefill_uses_dequant_workspace:
+            verify_prefix_lens_cpu = None
+            verify_seq_lens_cpu = None
+            if forward_batch.forward_mode.is_target_verify() and isinstance(
+                forward_batch.seq_lens_cpu, torch.Tensor
+            ):
+                # Draft block-extend carries no extend_* host lists: its
+                # prefix is seq_lens_cpu and the chunk is the verify block.
+                spec_info = forward_batch.spec_info
+                verify_block = int(spec_info.draft_token_num)
+                verify_prefix_lens_cpu = [
+                    int(v) - verify_block
+                    for v in forward_batch.seq_lens_cpu.tolist()
+                ]
+                verify_seq_lens_cpu = [verify_block] * len(verify_prefix_lens_cpu)
             kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
                 layer,
                 self.req_to_token_pool.req_to_token,
                 self.cpu_req_pool_indices,
-                forward_batch.extend_prefix_lens_cpu,
-                forward_batch.extend_seq_lens_cpu,
+                (
+                    verify_prefix_lens_cpu
+                    if verify_prefix_lens_cpu is not None
+                    else forward_batch.extend_prefix_lens_cpu
+                ),
+                (
+                    verify_seq_lens_cpu
+                    if verify_seq_lens_cpu is not None
+                    else forward_batch.extend_seq_lens_cpu
+                ),
                 self.page_size,
                 prepare_workspace=self.dq_page_table is not None,
                 use_ragged=self.forward_metadata.use_ragged,
@@ -2350,6 +2419,15 @@ class FlashInferIndicesUpdaterPrefill:
                         kv_start_idx=kv_start_idx,
                     )
                 )
+                if custom_kv_indices is not None:
+                    # The verify read comes from the FP4 dequant workspace, not
+                    # the pool: its CSR must point at the workspace page table
+                    # with page-aligned gaps skipped and exact token lengths.
+                    kv_indptr = torch.zeros_like(kv_indptr)
+                    kv_indptr[1 : bs + 1] = torch.cumsum(
+                        self.attn_backend.dq_paged_kernel_lens, dim=0
+                    )
+                    kv_indices = custom_kv_indices
             else:
                 kv_indices, kv_indptr, qo_indptr, custom_mask = (
                     spec_info.generate_attn_arg_prefill(
