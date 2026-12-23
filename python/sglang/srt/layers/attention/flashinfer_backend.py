@@ -365,6 +365,11 @@ class FlashInferAttnBackend(AttentionBackend):
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.kv_index_translator = model_runner.kv_index_translator
+        # NVFP4 draft-KV verify CUDA-graph support: persistent per-replay
+        # index buffers (fixed addresses, values refreshed before each replay).
+        self._dq_verify_block_idx = None
+        self._dq_verify_src_idx = None
+        self._dq_verify_graph_ready = False
         self._swa_kv_pool: Optional[BaseSWAKVPool] = self._resolve_swa_kv_pool(
             model_runner
         )
@@ -1086,7 +1091,7 @@ class FlashInferAttnBackend(AttentionBackend):
             return
         seq_lens_with_scratch = paged_seq_lens + [256]
         device = forward_batch.req_pool_indices.device
-        self.dq_page_table, _ = _dq_page_table(
+        self.dq_page_table, starts = _dq_page_table(
             seq_lens_with_scratch, self.page_size, device
         )
         self.dq_paged_kernel_lens = torch.tensor(
@@ -1095,6 +1100,62 @@ class FlashInferAttnBackend(AttentionBackend):
         self.cpu_req_pool_indices = forward_batch.req_pool_indices.to(
             "cpu", non_blocking=True
         )
+
+        # Graph-safe verify: the legacy dequant-workspace prep inside the
+        # captured forward is a host loop frozen at capture-time seq lens.
+        # Instead we stage, per replay (and during capture), fixed-shape index
+        # buffers: a padded source-slot buffer for the device-side prefix
+        # dequant, plus the current verify-block positions for index_copy.
+        self._dq_verify_graph_ready = False
+        block = int(getattr(spec_info, "draft_token_num", 0) or 0)
+        if self.prefill_uses_dequant_workspace and block > 0:
+            if self._dq_verify_block_idx is None:
+                self._dq_verify_block_idx = torch.empty(
+                    4096, device=device, dtype=torch.int64
+                )
+            block_pos = torch.cat(
+                [
+                    torch.arange(
+                        starts[i] + paged_seq_lens[i] - block,
+                        starts[i] + paged_seq_lens[i],
+                        device=device,
+                        dtype=torch.int64,
+                    )
+                    for i in range(len(paged_seq_lens))
+                ]
+            )
+            n = int(block_pos.numel())
+            self._dq_verify_block_idx[:n].copy_(block_pos)
+            self._dq_verify_block_idx_n = n
+
+            # Fixed-length (m - page_size) source-slot buffer for the
+            # graph-safe prefix dequant: row r maps to the pool slot of the
+            # token whose dq position is r, or a dummy slot (0) elsewhere.
+            pool = self.token_to_kv_pool
+            dq_k, _ = pool.get_dequant_workspace()
+            m = int(dq_k.shape[0])
+            cap = m - self.page_size
+            if (
+                self._dq_verify_src_idx is None
+                or self._dq_verify_src_idx.numel() != cap
+            ):
+                self._dq_verify_src_idx = torch.zeros(
+                    cap, device=device, dtype=torch.int64
+                )
+            src = self._dq_verify_src_idx
+            src.zero_()
+            req_to_token = self.req_to_token_pool.req_to_token
+            for i, req_idx in enumerate(
+                self.cpu_req_pool_indices.tolist()
+            ):
+                sl = paged_seq_lens[i]
+                if sl <= 0:
+                    continue
+                a = starts[i] - self.page_size
+                src[a : a + sl].copy_(
+                    req_to_token[int(req_idx), :sl].to(torch.int64)
+                )
+            self._dq_verify_graph_ready = True
 
     def _kv_write_scales(self, layer: RadixAttention):
         if self.kv_cache_quant_method.needs_global_scale():
@@ -1484,9 +1545,11 @@ class FlashInferAttnBackend(AttentionBackend):
         if self.prefill_uses_dequant_workspace:
             verify_prefix_lens_cpu = None
             verify_seq_lens_cpu = None
+            is_verify = False
             if forward_batch.forward_mode.is_target_verify() and isinstance(
                 forward_batch.seq_lens_cpu, torch.Tensor
             ):
+                is_verify = True
                 # Draft block-extend carries no extend_* host lists: its
                 # prefix is seq_lens_cpu and the chunk is the verify block.
                 spec_info = forward_batch.spec_info
@@ -1496,26 +1559,54 @@ class FlashInferAttnBackend(AttentionBackend):
                     for v in forward_batch.seq_lens_cpu.tolist()
                 ]
                 verify_seq_lens_cpu = [verify_block] * len(verify_prefix_lens_cpu)
-            kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
-                layer,
-                self.req_to_token_pool.req_to_token,
-                self.cpu_req_pool_indices,
-                (
-                    verify_prefix_lens_cpu
-                    if verify_prefix_lens_cpu is not None
-                    else forward_batch.extend_prefix_lens_cpu
-                ),
-                (
-                    verify_seq_lens_cpu
-                    if verify_seq_lens_cpu is not None
-                    else forward_batch.extend_seq_lens_cpu
-                ),
-                self.page_size,
-                prepare_workspace=self.dq_page_table is not None,
-                use_ragged=self.forward_metadata.use_ragged,
-                k_cur=k,
-                v_cur=v,
-            )
+            if (
+                is_verify
+                and getattr(self, "_dq_verify_graph_ready", False)
+                and self._dq_verify_block_idx is not None
+            ):
+                # Graph-safe verify: all shapes fixed. Prefix rows are
+                # dequantized from a padded source-slot buffer (per pool
+                # layer), then the current verify block is copied at staged
+                # positions.
+                dq_k, dq_v = pool.get_dequant_workspace()
+                if self._dq_verify_src_idx is not None:
+                    pool.dequant_verify_prefix_workspace(
+                        layer, self._dq_verify_src_idx, self.page_size
+                    )
+                n = int(getattr(self, "_dq_verify_block_idx_n", self._dq_verify_block_idx.numel()))
+                idx = self._dq_verify_block_idx[:n]
+                # index_copy_ has no fp8 kernel; copy the raw bytes via uint8.
+                dq_k.view(torch.uint8).index_copy_(
+                    0, idx, k.to(torch.float8_e4m3fn).view(torch.uint8)
+                )
+                dq_v.view(torch.uint8).index_copy_(
+                    0, idx, v.to(torch.float8_e4m3fn).view(torch.uint8)
+                )
+                kv_cache = (
+                    dq_k.view(-1, layer.tp_k_head_num, layer.head_dim),
+                    dq_v.view(-1, layer.tp_v_head_num, layer.head_dim),
+                )
+            else:
+                kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
+                    layer,
+                    self.req_to_token_pool.req_to_token,
+                    self.cpu_req_pool_indices,
+                    (
+                        verify_prefix_lens_cpu
+                        if verify_prefix_lens_cpu is not None
+                        else forward_batch.extend_prefix_lens_cpu
+                    ),
+                    (
+                        verify_seq_lens_cpu
+                        if verify_seq_lens_cpu is not None
+                        else forward_batch.extend_seq_lens_cpu
+                    ),
+                    self.page_size,
+                    prepare_workspace=self.dq_page_table is not None,
+                    use_ragged=self.forward_metadata.use_ragged,
+                    k_cur=k,
+                    v_cur=v,
+                )
         else:
             kv_cache = pool.get_kv_buffer(layer.layer_id)
 

@@ -1323,21 +1323,28 @@ class DFlash2DraftLfm3(DFlash2DraftModel):
     of q_norm/k_norm, o_proj, and gate/up/down_proj).
     """
 
+    # The LFM3 drafter supports ModelOpt NVFP4 checkpoints: the quantized
+    # checkpoint carries weight/scale tensors for the dense Linear layers
+    # (qkv_proj/o_proj/gate_up_proj/down_proj/fc) alongside the BF16 norms,
+    # conv kernels and selector codebooks.
+    supports_quantization = True
+
+    _NATIVE_RENAMES = (
+        ("self_attn.q_layernorm.", "self_attn.q_norm."),
+        ("self_attn.k_layernorm.", "self_attn.k_norm."),
+        ("self_attn.out_proj.", "self_attn.o_proj."),
+        ("mlp.w1.", "mlp.gate_proj."),
+        ("mlp.w3.", "mlp.up_proj."),
+        ("mlp.w2.", "mlp.down_proj."),
+    )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         renamed = []
         for name, weight in weights:
-            if name.endswith("self_attn.q_layernorm.weight"):
-                name = name[: -len("q_layernorm.weight")] + "q_norm.weight"
-            elif name.endswith("self_attn.k_layernorm.weight"):
-                name = name[: -len("k_layernorm.weight")] + "k_norm.weight"
-            elif name.endswith("self_attn.out_proj.weight"):
-                name = name[: -len("out_proj.weight")] + "o_proj.weight"
-            elif name.endswith("mlp.w1.weight"):
-                name = name[: -len("mlp.w1.weight")] + "mlp.gate_proj.weight"
-            elif name.endswith("mlp.w3.weight"):
-                name = name[: -len("mlp.w3.weight")] + "mlp.up_proj.weight"
-            elif name.endswith("mlp.w2.weight"):
-                name = name[: -len("mlp.w2.weight")] + "mlp.down_proj.weight"
+            for old, new in self._NATIVE_RENAMES:
+                if old in name:
+                    name = name.replace(old, new)
+                    break
             renamed.append((name, weight))
         return super().load_weights(renamed)
 

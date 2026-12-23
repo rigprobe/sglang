@@ -3264,7 +3264,6 @@ class MHATokenToKVPool(KVCache):
                 )
                 dq_k[cur_token_idx_dq : cur_token_idx_dq + prev_len] = k_prev_fp8
                 dq_v[cur_token_idx_dq : cur_token_idx_dq + prev_len] = v_prev_fp8
-
             if k_cur_fp8 is not None:
                 cur_end = cur_batch_start_loc_cpu + extend_len
                 dst_start = cur_token_idx_dq + prev_len
@@ -3281,6 +3280,34 @@ class MHATokenToKVPool(KVCache):
             )
 
         return dq_k, dq_v
+
+    def dequant_verify_prefix_workspace(
+        self,
+        layer: RadixAttention,
+        src_idx: torch.Tensor,
+        page_size: int,
+        layer_id_override: Optional[int] = None,
+    ) -> None:
+        """Device-side (graph-safe) prefix dequant for verify replay.
+
+        ``src_idx`` is a fixed-length (m - page_size) index buffer mapping each
+        dq workspace row [page_size, m) to its pool slot; rows outside a
+        request's real span map to a dummy slot and are never read. All shapes
+        are fixed, so the captured CUDA graph can replay it with new values.
+        """
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
+        k_fp4, v_fp4, k_scales, v_scales = self.get_raw_kv_buffer(layer_id)
+        dq_k, dq_v = self.get_dequant_workspace()
+        k_prev_fp8, v_prev_fp8 = self.quant_method.dequantize_prev_kv(
+            k_fp4[src_idx],
+            k_scales[src_idx],
+            v_fp4[src_idx],
+            v_scales[src_idx],
+            layer.layer_id,
+        )
+        end = page_size + int(src_idx.numel())
+        dq_k[page_size:end].copy_(k_prev_fp8)
+        dq_v[page_size:end].copy_(v_prev_fp8)
 
     def _prepare_dequant_decode_workspace(
         self,
