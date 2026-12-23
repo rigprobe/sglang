@@ -45,6 +45,17 @@ from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_MAX
 from sglang.srt.runtime_context import get_platform
 
 
+def _lfm3_d2_poison(*bufs):
+    """D2 poison test: fill the dequant workspace with a sentinel value."""
+    import os as _os
+    if not _os.environ.get("LFM3_D2_POISON"):
+        return
+    sentinel = 130.0 if _os.environ["LFM3_D2_POISON"] == "nan_inf" else 3.0
+    for b in bufs:
+        if b is not None:
+            b.fill_(sentinel)
+
+
 class KVCacheAttentionPhase(str, Enum):
     PREFILL = "prefill"
     DECODE = "decode"
@@ -677,6 +688,7 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
             if dq_dtype is not None
             else None
         )
+        _lfm3_d2_poison(dq_k_buffer, dq_v_buffer)
 
         return {
             "k_buffer": k_buffer,
@@ -839,6 +851,7 @@ class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
             if dq_dtype is not None
             else None
         )
+        _lfm3_d2_poison(dq_k_buffer, None)
         dq_v_buffer = (
             torch.zeros((m, head_num, head_dim), dtype=dq_dtype, device=device)
             if dq_dtype is not None
